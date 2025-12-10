@@ -1,0 +1,22 @@
+[features]
+resolution = true
+skip-lint = false
+
+[programs.localnet]
+funding_rate = "zVnpsbtUgvLgLcFkrc3Z7XhC46KLfkr2opdqWMTGSCn"
+
+[registry]
+url = "https://api.apr.dev"
+
+[provider]
+cluster = "localnet"
+wallet = "~/.config/solana/id.json"
+
+[scripts]
+test = "anchor deploy && cargo test --manifest-path=./tests/Cargo.toml --test integration_test"
+
+[test]
+startup_wait = 20000
+shutdown_wait = 2000
+upgradeable = false
+

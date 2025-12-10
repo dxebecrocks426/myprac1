@@ -1,0 +1,45 @@
+# Rust
+target/
+Cargo.lock
+**/*.rs.bk
+
+# Anchor
+.anchor/
+target/
+test-ledger/
+
+# IDL
+target/idl/
+target/types/
+
+# Node
+node_modules/
+
+# Environment
+.env
+.env.local
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Database
+*.db
+*.sqlite
+
+# Keys
+*.json
+!package.json
+!tsconfig.json
+ephemeral-keypair*.json
+

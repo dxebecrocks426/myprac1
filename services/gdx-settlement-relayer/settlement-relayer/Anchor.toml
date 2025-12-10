@@ -1,0 +1,23 @@
+[toolchain]
+
+[features]
+resolution = true
+skip-lint = false
+
+[programs.localnet]
+settlement_relayer = "BiBC63aWHkEEH1op6ATVNG4U85Qx3spNMfZtj6Yv6uZi"
+
+[registry]
+url = "https://api.apr.dev"
+
+[provider]
+cluster = "localnet"
+wallet = "~/.config/solana/id.json"
+
+[scripts]
+test = "anchor deploy --no-idl && cargo test --manifest-path=./tests/Cargo.toml --test integration_test"
+
+[test]
+startup_wait = 20000
+shutdown_wait = 2000
+upgradeable = false

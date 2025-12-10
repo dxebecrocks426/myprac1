@@ -1,0 +1,361 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches:
+      - main
+
+jobs:
+  lint-and-test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/gq-godark/gdx-golden-image:latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        run: |
+          # Ensure Rust is available and default toolchain is set
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # Check if stable toolchain exists, install if needed, then set as default
+          if ! rustup toolchain list | grep -q "stable"; then
+            echo "Installing stable Rust toolchain..."
+            rustup install stable
+          fi
+          rustup default stable
+          rustup update stable || true
+
+      - name: Verify installations
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc --version
+          cargo --version
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$HOME/.cargo/bin:$PATH"
+          solana --version
+          # Activate Anchor version manager
+          yes | avm use 0.32.1 || true
+          anchor --version
+
+      - name: Build program
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: true
+        run: |
+          # Ensure system Rust is in PATH before Solana (Solana bundles its own Rust)
+          export PATH="$HOME/.cargo/bin:$HOME/.local/share/solana/install/active_release/bin:$PATH"
+          # Activate Anchor version manager
+          yes | avm use 0.32.1 || true
+          # Force cargo to use stable Rust (override any toolchain files or Solana's bundled Rust)
+          export RUSTUP_TOOLCHAIN=stable
+          # Ensure sccache is used (should be auto-configured via Cargo config)
+          export RUSTC_WRAPPER=sccache
+          cd services/gdx-settlement-relayer/settlement-relayer
+          # Set rustup override to ensure stable is used
+          rustup override set stable || true
+          # Prevent Anchor from installing its own Rust toolchain
+          export ANCHOR_SKIP_RUST_INSTALL=1
+          # Retry anchor build in case of transient network errors
+          anchor build || (echo "Build failed, retrying once..." && sleep 5 && anchor build)
+          # Show sccache stats
+          echo "📊 sccache statistics:"
+          sccache --show-stats || echo "sccache stats unavailable"
+
+      - name: Generate test keypair
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$HOME/.cargo/bin:$PATH"
+          cd services/gdx-settlement-relayer/settlement-relayer
+          mkdir -p target/deploy programs/settlement-relayer/target/deploy
+          if [ ! -f target/deploy/settlement_relayer-keypair.json ]; then
+            solana-keygen new --outfile target/deploy/settlement_relayer-keypair.json --no-bip39-passphrase --force
+          fi
+          if [ ! -f programs/settlement-relayer/target/deploy/settlement_relayer-keypair.json ]; then
+            cp target/deploy/settlement_relayer-keypair.json programs/settlement-relayer/target/deploy/settlement_relayer-keypair.json
+          fi
+
+      - name: Sync program IDs
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$HOME/.cargo/bin:$PATH"
+          cd services/gdx-settlement-relayer/settlement-relayer
+          # Activate Anchor version manager
+          yes | avm use 0.32.1 || true
+          anchor keys sync || true
+
+      - name: Get program ID and update test config
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$HOME/.cargo/bin:$PATH"
+          cd services/gdx-settlement-relayer/settlement-relayer
+          PROGRAM_ID=$(solana address -k target/deploy/settlement_relayer-keypair.json)
+          echo "Program ID: $PROGRAM_ID"
+
+          # Use environment variable for RPC URL if set, otherwise default to localhost
+          RPC_URL="${SOLANA_RPC_URL:-http://127.0.0.1:8899}"
+          echo "Using RPC URL: $RPC_URL"
+
+          # Write config to crate root so integration tests can find it
+          echo "{\"program_id\":\"$PROGRAM_ID\",\"rpc_url\":\"$RPC_URL\"}" > config.json
+          cat config.json
+
+      - name: Copy program binary
+        run: |
+          cd services/gdx-settlement-relayer/settlement-relayer
+          mkdir -p target/deploy
+          if [ -f programs/settlement-relayer/target/deploy/settlement_relayer.so ]; then
+            cp programs/settlement-relayer/target/deploy/settlement_relayer.so target/deploy/settlement_relayer.so
+          else
+            echo "Warning: Program binary not found, deployment may fail"
+          fi
+
+      - name: Create default Solana wallet
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$HOME/.cargo/bin:$PATH"
+          mkdir -p ~/.config/solana
+          if [ ! -f ~/.config/solana/id.json ]; then
+            solana-keygen new --outfile ~/.config/solana/id.json --no-bip39-passphrase --force
+          fi
+
+          # Use environment variable for RPC URL if set
+          RPC_URL="${SOLANA_RPC_URL:-http://127.0.0.1:8899}"
+          solana config set --url "$RPC_URL"
+
+          # Fund the wallet
+          echo "Funding wallet on $RPC_URL..."
+          # Try multiple times in case of timeouts
+          i=1
+          while [ "$i" -le 5 ]; do
+            if solana airdrop 10 --url "$RPC_URL"; then
+              echo "✓ Wallet funded"
+              break
+            fi
+            echo "Airdrop failed, retrying..."
+            i=$((i + 1))
+            sleep 2
+          done
+
+      - name: Start Solana Test Validator
+        if: env.USE_EXTERNAL_VALIDATOR != 'true'
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$HOME/.cargo/bin:$PATH"
+
+          # Clean up any existing validator processes 
+          if command -v pkill >/dev/null 2>&1; then
+            pkill -9 -f solana-test-validator || true
+          fi
+          sleep 1
+
+          # Start validator in background with nohup to ensure it persists across steps
+          # Store validator files in settlement-relayer directory
+          cd services/gdx-settlement-relayer/settlement-relayer
+          nohup solana-test-validator --reset --quiet > validator.log 2>&1 &
+          VALIDATOR_PID=$!
+          echo $VALIDATOR_PID > validator.pid
+          echo "Started validator with PID: $VALIDATOR_PID"
+
+          # Verify the process is running
+          if ! kill -0 $VALIDATOR_PID 2>/dev/null; then
+            echo "❌ Validator process failed to start"
+            cat validator.log || true
+            exit 1
+          fi
+
+          # Wait for validator to be ready
+          echo "Waiting for validator to start..."
+          i=1
+          while [ "$i" -le 60 ]; do
+            if solana cluster-version --url http://127.0.0.1:8899 > /dev/null 2>&1; then
+              echo "✓ Validator is ready!"
+              break
+            fi
+
+            if [ "$i" -eq 60 ]; then
+              echo "✗ Validator failed to start within 60 seconds"
+              echo "Validator log:"
+              cat validator.log || true
+              echo "Checking if process is still running:"
+              if command -v ps >/dev/null 2>&1; then
+                ps aux | grep solana-test-validator || true
+              else
+                echo "ps command not available in this environment"
+              fi
+              exit 1
+            fi
+            i=$((i + 1))
+            sleep 1
+          done
+
+          # Fund the default wallet
+          echo "Funding default wallet..."
+          solana airdrop 10 --url http://127.0.0.1:8899 || true
+
+          # Ensure config.json exists with correct RPC URL before tests run
+          # This overwrites any hardcoded config.json files (e.g., with host.docker.internal)
+          # to use the correct RPC URL for GitHub Actions
+          PROGRAM_ID=$(solana address -k target/deploy/settlement_relayer-keypair.json 2>/dev/null || echo "")
+          if [ -z "$PROGRAM_ID" ]; then
+            echo "Warning: Could not read program ID from keypair, using existing config.json"
+            # If we can't read program ID, try to preserve it from existing config
+            if [ -f config.json ]; then
+              PROGRAM_ID=$(grep -o '"program_id": *"[^"]*"' config.json | cut -d'"' -f4 || echo "")
+            fi
+          fi
+          if [ -n "$PROGRAM_ID" ]; then
+            RPC_URL="${SOLANA_RPC_URL:-http://127.0.0.1:8899}"
+            echo "{\"program_id\":\"$PROGRAM_ID\",\"rpc_url\":\"$RPC_URL\"}" > config.json
+            echo "Test config:"
+            cat config.json
+          else
+            echo "Warning: Could not determine program ID, tests may fail"
+          fi
+
+          # Verify validator is still running
+          if ! kill -0 $VALIDATOR_PID 2>/dev/null; then
+            echo "❌ Validator process died unexpectedly"
+            cat validator.log || true
+            exit 1
+          fi
+          cd ..
+        env:
+          RUST_LOG: error
+
+      - name: Deploy program
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$HOME/.cargo/bin:$PATH"
+          cd services/gdx-settlement-relayer/settlement-relayer
+
+          # If using external validator, skip pid check
+          if [ "$USE_EXTERNAL_VALIDATOR" != "true" ]; then
+            # Verify validator is still running
+            if [ -f validator.pid ]; then
+              VALIDATOR_PID=$(cat validator.pid)
+              if ! kill -0 $VALIDATOR_PID 2>/dev/null; then
+                echo "⚠️  Warning: Validator process not found, but continuing..."
+              fi
+            fi
+          fi
+          # Activate Anchor version manager
+          yes | avm use 0.32.1 || true
+          RPC_URL="${SOLANA_RPC_URL:-http://127.0.0.1:8899}"
+          export ANCHOR_PROVIDER_URL="$RPC_URL"
+          echo "Deploying to $RPC_URL"
+          anchor deploy --no-idl --provider.cluster "$RPC_URL" || true
+
+      - name: Build relayer service
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export RUSTC_WRAPPER=sccache
+          cd services/gdx-settlement-relayer/settlement-relayer/relayer-service
+          cargo build --release --quiet
+
+      - name: Run tests
+        run: |
+          export PATH="$HOME/.local/share/solana/install/active_release/bin:$HOME/.cargo/bin:$PATH"
+          export RUSTC_WRAPPER=sccache
+          cd services/gdx-settlement-relayer/settlement-relayer
+
+          RPC_URL="${SOLANA_RPC_URL:-http://127.0.0.1:8899}"
+          export ANCHOR_PROVIDER_URL="$RPC_URL"
+
+          # Verify validator is still running before tests
+          if [ "$USE_EXTERNAL_VALIDATOR" != "true" ]; then
+            if [ -f validator.pid ]; then
+              VALIDATOR_PID=$(cat validator.pid)
+              if ! kill -0 $VALIDATOR_PID 2>/dev/null; then
+                echo "❌ Error: Validator process died before tests"
+                if [ -f validator.log ]; then
+                  echo "Validator log:"
+                  tail -50 validator.log || true
+                fi
+                exit 1
+              fi
+              echo "✓ Validator is running (PID: $VALIDATOR_PID)"
+            fi
+          else
+            echo "Using external validator at $RPC_URL"
+          fi
+
+          # Verify validator is accessible
+          if ! solana cluster-version --url "$RPC_URL" > /dev/null 2>&1; then
+            echo "❌ Error: Validator is not accessible at $RPC_URL"
+            if [ "$USE_EXTERNAL_VALIDATOR" == "true" ]; then
+              echo "Please check that your external validator is running and accessible."
+              echo "If running on host, ensure it's listening on the correct interface."
+            fi
+            exit 1
+          fi
+
+          # Ensure config.json exists for tests (copy from root if needed)
+          if [ ! -f config.json ]; then
+            echo "Warning: config.json not found, creating from program ID..."
+            PROGRAM_ID=$(solana address -k target/deploy/settlement_relayer-keypair.json 2>/dev/null || echo "")
+            if [ -n "$PROGRAM_ID" ]; then
+              echo "{\"program_id\":\"$PROGRAM_ID\",\"rpc_url\":\"$RPC_URL\"}" > config.json
+              EOF
+            fi
+          fi
+          # Also ensure it's in tests directory
+          cp config.json tests/config.json || true
+
+          cargo test --manifest-path=./tests/Cargo.toml --test integration_test -- --nocapture --test-threads=1
+          # Show final sccache stats
+          echo "📊 Final sccache statistics:"
+          sccache --show-stats || echo "sccache stats unavailable"
+
+      - name: Show validator logs on failure
+        if: failure() && env.USE_EXTERNAL_VALIDATOR != 'true'
+        run: |
+          cd services/gdx-settlement-relayer/settlement-relayer
+          if [ -f validator.log ]; then
+            echo "=== Validator Logs ==="
+            tail -100 validator.log || true
+          fi
+
+          if [ -f validator.pid ]; then
+            VALIDATOR_PID=$(cat validator.pid)
+            echo "Validator PID was: $VALIDATOR_PID"
+            if command -v ps >/dev/null 2>&1; then
+              ps aux | grep solana-test-validator || true
+            else
+              echo "ps command not available in this environment"
+            fi
+          fi
+
+      - name: Stop validator
+        if: always() && env.USE_EXTERNAL_VALIDATOR != 'true'
+        run: |
+          cd services/gdx-settlement-relayer/settlement-relayer
+          echo "Stopping validator..."
+
+          # Try graceful shutdown first
+          if [ -f validator.pid ]; then
+            VALIDATOR_PID=$(cat validator.pid)
+            echo "Attempting to stop validator PID: $VALIDATOR_PID"
+            kill $VALIDATOR_PID 2>/dev/null || true
+            sleep 2
+            
+            # Force kill if still running
+            if kill -0 $VALIDATOR_PID 2>/dev/null; then
+              echo "Force killing validator..."
+              kill -9 $VALIDATOR_PID 2>/dev/null || true
+            fi
+            rm -f validator.pid
+          fi
+
+          # Clean up any remaining validator processes
+          if command -v pkill >/dev/null 2>&1; then
+            pkill -9 -f solana-test-validator || true
+          fi
+          sleep 1
+
+          # Verify cleanup
+          if command -v pgrep >/dev/null 2>&1; then
+            if pgrep -f solana-test-validator > /dev/null; then
+              echo "⚠️  Warning: Some validator processes may still be running"
+            else
+              echo "✓ Validator stopped successfully"
+            fi
+          else
+            echo "pgrep not available; assuming validator stopped"
+          fi
+

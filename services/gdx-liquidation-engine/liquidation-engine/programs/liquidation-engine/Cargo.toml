@@ -1,0 +1,29 @@
+[package]
+name = "liquidation-engine"
+version = "0.1.0"
+description = "Liquidation engine program for GoDark DEX"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "liquidation_engine"
+
+[features]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+cpi = ["no-entrypoint"]
+idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+anchor-debug = []
+custom-panic = []
+custom-heap = []
+solana = []
+default = []
+
+[dependencies]
+anchor-lang = { version = "0.32.1", features = ["init-if-needed"] }
+anchor-spl = "0.32.1"
+# Required for clippy linting - Anchor macros need this to resolve properly
+# Anchor warns against this but it's necessary for clippy to work correctly
+solana-program = "2.3"
+

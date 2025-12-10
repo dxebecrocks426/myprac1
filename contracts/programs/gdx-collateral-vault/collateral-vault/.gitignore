@@ -1,0 +1,12 @@
+target/
+**/*.rs.bk
+.DS_Store
+.anchor
+test-ledger/
+node_modules/
+*.log
+.env
+*.pem
+keypair.json
+.idl/
+
